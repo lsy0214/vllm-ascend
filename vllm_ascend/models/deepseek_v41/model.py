@@ -854,9 +854,6 @@ class DeepseekV41SWAAttention(nn.Module):
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         if str(vllm_config.cache_config.cache_dtype).lower() == "int8" and not swa_packed_int8:
-            # --kv-cache-dtype int8 selects the C8 packed ABI. Target SWA-only
-            # layers are packed in as well; only the DSpark draft keeps the
-            # standard model-dtype cache.
             kv_cache_dtype = vllm_config.model_config.dtype
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
@@ -930,6 +927,10 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         layer_idx = int(prefix.split(".")[-2])
         topology = build_layer_plan(config)
         role = topology.layer(layer_idx)
+        uses_int8_packed = (
+            uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
+            and uses_int8_packed_ratio(role.compress_ratio)
+        )
         super().__init__(
             vllm_config=vllm_config,
             config=config,
@@ -940,10 +941,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
-            swa_packed_int8=(
-                uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
-                and uses_int8_packed_ratio(role.compress_ratio)
-            ),
+            swa_packed_int8=uses_int8_packed,
             swa_packed_int8_compress_ratio=role.compress_ratio,
         )
         block_size = vllm_config.cache_config.block_size
@@ -951,14 +949,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.topology = topology
         self.shared_state: DeepseekV41SharedAttentionState | None = None
         self.prefix = prefix
-        backend = DeviceOperator.get_dsv41_packed_cache_ops(vllm_config.cache_config.cache_dtype)
-        if (
-            backend is not None
-            and getattr(backend, "uses_int8_packed_cache", False)
-            and not uses_int8_packed_ratio(role.compress_ratio)
-        ):
-            backend = None
-        self.packed_cache_ops = backend
+        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.uses_int8_packed_cache = bool(uses_int8_packed)
         width = config.head_dim
         self.softmax_scale = width**-0.5
         if role.is_kv_source:
@@ -2176,7 +2168,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
         self.requires_uncompiled_fallback = (
-            DeviceOperator.get_dsv41_packed_cache_ops(vllm_config.cache_config.cache_dtype) is not None
+            DeviceOperator.get_dsv41_packed_cache_ops() is not None
+            or uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
         )
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
